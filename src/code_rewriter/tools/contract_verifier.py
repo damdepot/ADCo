@@ -1,4 +1,5 @@
 import ast
+import functools
 import re
 from typing import Dict, List, Optional
 
@@ -12,6 +13,7 @@ from ..models import (
     TargetStatus,
     DependencyType,
 )
+from ..models.verification_models import VerificationGap
 from .ast_analyzer import analyze_source
 from .._common import target_names
 from ..models.ast_models import FileAnalysis, FunctionAnalysis, DatabaseOperation
@@ -24,17 +26,228 @@ from .sql_analysis import (
     duplicate_where_sql,
     unknown_query_key_sql,
     placeholder_param_mismatch_sql,
+    dynamic_placeholder_arity_sql,
+    values_alias_arity_sql,
+    composite_tuple_order_sql,
+    batched_write_tuple_order_sql,
+    write_tables_sql,
+    narrow_key_pick_sql,
+    orig_identity_sql,
+    _pinned_names,
+    _producer_table,
+    _name_matches_column,
+    aggregate_queries_sql,
+    wrong_table_column_sql,
+    insert_column_values_arity_sql,
+    unknown_values_column_sql,
+    group_by_consistency_sql,
+    returned_select_modifiers_sql,
+    table_column_prefix_mismatch_sql,
+    ambiguous_values_alias_sql,
+    statement_placeholder_sql,
+    mogrify_with_params_sql,
+    empty_params_with_placeholders_sql,
+    returned_row_widths_sql,
     duplicate_column_predicate_sql,
     fragile_composite_agg_sql,
     composite_any_array_sql,
     lookup_key_not_selected_sql,
+    find_select_column_count,
+    _iter_analyzed,
+    _placeholder_count,
+    _static_params_count,
+    _sql_affine,
+    _param_list_affines,
+    _params_affine,
+    _single_symbols,
+    _resolve_symbols,
 )
 from .python_analysis import (
+    _bound_names,
     percent_format_arity_violations,
     undefined_name_violations,
+    possibly_unbound_violations,
     slow_executemany_violations,
+    _ModFormatAnalyzer,
+    _raw_string,
+    _supplied_args,
+    _scan_conversions,
+    _index_scope_nodes,
+    _is_dynamic_scope,
+    _has_star_import,
 )
+from .sql_resolver import SENTINEL
 from .query_constant import SINGLE_QUERY_PATTERN, target_constant
+
+MAX_GAPS_PER_CONTRACT = 20
+MAX_GAPS_PER_RUN = 50
+
+_REASON_PERCENT = "template or arguments not statically resolvable"
+_REASON_DYNAMIC_SQL = "dynamic SQL or unknown parameter count"
+_REASON_SYMBOLIC = "symbolic placeholder arithmetic not resolvable"
+_REASON_ROW_INDEX = "SELECT column count not resolvable"
+
+
+def dedupe_gaps(gaps: list[dict], cap: int) -> list[dict]:
+    """Dedupe gaps by (check, function, line, reason) and cap the total."""
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for gap in gaps:
+        key = (
+            gap.get("check"),
+            gap.get("function", ""),
+            gap.get("line"),
+            gap.get("reason", ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(gap)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _gap(check: str, reason: str, function: str = "", line: Optional[int] = None) -> dict:
+    return {"check": check, "function": function or "", "line": line, "reason": reason}
+
+
+def _in_regions_filter(target_regions: Optional[set[str]]):
+    regions = {r for r in (target_regions or set()) if r}
+
+    def _in_regions(function: str) -> bool:
+        if not regions:
+            return True
+        return function in regions or function.split(".")[-1] in regions
+
+    return _in_regions
+
+
+def _collect_gap_candidates(
+    optimized_source: str, target_regions: Optional[set[str]]
+) -> list[dict]:
+    """Mirror the skip paths of the deterministic checks and record gaps.
+
+    Every branch here corresponds to a ``continue`` in the detector: the check
+    saw a site but could not evaluate it, so the rewrite is only partially
+    verified. Mirrored deliberately (not shared) so detector violation
+    semantics stay untouched.
+    """
+    gaps: list[dict] = []
+    in_regions = _in_regions_filter(target_regions)
+    try:
+        tree = ast.parse(optimized_source)
+    except SyntaxError:
+        return gaps
+
+    # check_undefined_names
+    if _has_star_import(tree):
+        gaps.append(
+            _gap(
+                "check_undefined_names",
+                "star import without original source",
+            )
+        )
+    scope_index: Dict[tuple, tuple] = {}
+    _index_scope_nodes(tree, "", scope_index)
+    for node, qualified in scope_index.values():
+        if qualified and in_regions(qualified) and _is_dynamic_scope(node):
+            gaps.append(
+                _gap(
+                    "check_undefined_names",
+                    "dynamic scope (globals/locals/eval/exec)",
+                    qualified,
+                    getattr(node, "lineno", None),
+                )
+            )
+
+    # check_percent_format_arity
+    for name, analyzer in _iter_analyzed(optimized_source, _ModFormatAnalyzer):
+        if not in_regions(name):
+            continue
+        for binop, local_vars in analyzer.mod_nodes:
+            template = _raw_string(binop.left, local_vars, analyzer.module_dicts)
+            if not isinstance(template, str):
+                gaps.append(
+                    _gap("check_percent_format_arity", _REASON_PERCENT, name, binop.lineno)
+                )
+                continue
+            positional, named = _scan_conversions(template)
+            # An f-string carrying a conversion is a flagged violation, not a gap.
+            if isinstance(binop.left, ast.JoinedStr) and (positional or named):
+                continue
+            if SENTINEL in template:
+                gaps.append(
+                    _gap("check_percent_format_arity", _REASON_PERCENT, name, binop.lineno)
+                )
+                continue
+            if _supplied_args(binop.right, local_vars, analyzer.module_dicts) is None:
+                gaps.append(
+                    _gap("check_percent_format_arity", _REASON_PERCENT, name, binop.lineno)
+                )
+
+    # check_placeholder_param_mismatch / check_dynamic_placeholder_arity / check_row_indices
+    for name, analyzer in _iter_analyzed(optimized_source):
+        if not in_regions(name):
+            continue
+        param_affines = _param_list_affines(analyzer.function_node)
+        for sql, line, sql_node, params_node, method in analyzer.execute_calls:
+            if method != "execute":
+                continue
+            dynamic = (
+                not isinstance(sql, str)
+                or SENTINEL in sql
+                or not analyzer.is_exact(sql_node)
+            )
+            unknown_params = False
+            if not dynamic:
+                positional, named = _placeholder_count(sql)
+                if named:
+                    unknown_params = not isinstance(params_node, ast.Dict)
+                else:
+                    unknown_params = _static_params_count(params_node) is None
+            if dynamic or unknown_params:
+                gaps.append(
+                    _gap("check_placeholder_param_mismatch", _REASON_DYNAMIC_SQL, name, line)
+                )
+
+            sql_affine = _sql_affine(sql_node, analyzer.sql_ast_vars)
+            if sql_affine is None:
+                gaps.append(
+                    _gap("check_dynamic_placeholder_arity", _REASON_SYMBOLIC, name, line)
+                )
+                continue
+            if not sql_affine.syms:
+                # Static SQL: placeholder_param_mismatch owns it.
+                continue
+            sql_symbols = _single_symbols(sql_affine)
+            if not sql_symbols:
+                gaps.append(
+                    _gap("check_dynamic_placeholder_arity", _REASON_SYMBOLIC, name, line)
+                )
+                continue
+            params_affine = _params_affine(params_node, param_affines)
+            if params_affine is None:
+                gaps.append(
+                    _gap("check_dynamic_placeholder_arity", _REASON_SYMBOLIC, name, line)
+                )
+                continue
+            params_symbols = _resolve_symbols(params_affine, set(sql_symbols))
+            if params_symbols is None or set(params_symbols) != set(sql_symbols):
+                gaps.append(
+                    _gap("check_dynamic_placeholder_arity", _REASON_SYMBOLIC, name, line)
+                )
+
+        for sql, reads in analyzer.row_reads.items():
+            if not reads:
+                continue
+            if find_select_column_count(sql) is None:
+                _, line = max(reads, key=lambda item: item[0])
+                gaps.append(
+                    _gap("check_row_indices", _REASON_ROW_INDEX, name, line)
+                )
+
+    return gaps
 
 def _extract_function_ast_map(source: Optional[str]) -> Dict[str, ast.AST]:
     if not source:
@@ -54,6 +267,36 @@ def _extract_function_ast_map(source: Optional[str]) -> Dict[str, ast.AST]:
                     if child.name not in res:
                         res[child.name] = child
     return res
+
+def _mentioned_names(source: Optional[str]) -> set[str]:
+    """Every identifier occurring anywhere in *source* (a lenient allowlist).
+
+    Used to keep star-import-provided names that the original file already
+    mentions from being reported as undefined in a rewrite.
+    """
+    if not source:
+        return set()
+    try:
+        tree = ast.parse(source)
+    except Exception:
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        names |= _bound_names(node)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.split(".")[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+    return names
 
 def _is_n1(contract: RewriteContract) -> bool:
     """True when the contract targets an N+1 / batching / combining rewrite."""
@@ -166,7 +409,12 @@ def _resolve_region_node(ast_map: Dict[str, ast.AST], region: Optional[str]) -> 
             return node
     return None
 
-def verify_contract(original_source: str, optimized_source: str, contract: RewriteContract) -> VerificationResult:
+def verify_contract(
+    original_source: str,
+    optimized_source: str,
+    contract: RewriteContract,
+    gaps: Optional[List[dict]] = None,
+) -> VerificationResult:
     violations: List[VerificationViolation] = []
     checks: List[VerificationCheck] = []
     
@@ -328,6 +576,20 @@ def verify_contract(original_source: str, optimized_source: str, contract: Rewri
             target_regions.add(t.qualified_function)
         if t.function:
             target_regions.add(t.function)
+
+    # Verification gaps: record where a deterministic check skipped its input
+    # (inside the target regions only). Never raises: gaps are evidence, not
+    # a reason to fail verification.
+    collected_gaps: List[dict] = []
+    try:
+        collected_gaps = dedupe_gaps(
+            _collect_gap_candidates(optimized_source, target_regions),
+            MAX_GAPS_PER_CONTRACT,
+        )
+    except Exception:
+        collected_gaps = []
+    if gaps is not None:
+        gaps.extend(collected_gaps)
 
     if is_n1 and target_regions:
         target_orig_funcs = [f for f in _get_all_functions(orig_ast) if (f.qualified_name in target_regions or f.name in target_regions)]
@@ -551,6 +813,385 @@ def verify_contract(original_source: str, optimized_source: str, contract: Rewri
         ))
 
     for site in _new_sites(
+        dynamic_placeholder_arity_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="DYNAMIC_PLACEHOLDER_ARITY",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} builds SQL with {site['placeholders']} "
+                f"placeholder(s) but passes {site['params']} parameter(s) "
+                f"({site['sql_shape']}). The two counts only agree for a batch of one "
+                "element, so any n >= 2 raises at runtime (psycopg2 applies `%` itself: "
+                "'TypeError: not all arguments converted during string formatting'). "
+                "Hoist the scalar placeholder out of the per-row parameter list so it is "
+                "passed once, or use execute_batch. Fix the counts so they match for every "
+                "batch size, not just n=1."
+            ),
+        ))
+
+    for site in _new_sites(
+        values_alias_arity_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="VALUES_ALIAS_ARITY",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} builds a VALUES row with {site['row_width']} "
+                f"expression(s) but the alias declares {site['alias_columns']} column(s) "
+                f"({site['sql_shape']}). Postgres rejects the statement for every input "
+                "(\"table has N columns available but M columns specified\"), so the "
+                "transaction fails at runtime. Make the row width match the alias column "
+                "list, or write one row per tuple."
+            ),
+        ))
+
+    for site in _new_sites(
+        composite_tuple_order_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="COMPOSITE_TUPLE_ORDER",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} flattens tuple "
+                f"({', '.join(site['tuple_order'])}) into the composite predicate "
+                f"({', '.join(site['columns'])}) IN (...), but its names match "
+                f"({', '.join(site['expected_order'])}). A swapped composite key makes the "
+                "batched predicate match nothing, so the lookup map is empty and any "
+                "downstream index/assert fails. Keep the SQL column order, the tuple order, "
+                "the dict key, and the flattened parameters identical."
+            ),
+        ))
+
+    for site in _new_sites(
+        batched_write_tuple_order_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="BATCHED_WRITE_TUPLE_ORDER",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} passes batched tuples "
+                f"({', '.join(site['tuple_order'])}) to a statement whose WHERE keys are "
+                f"({', '.join(site['columns'])}); the matching order is "
+                f"({', '.join(site['expected_order'])}). A swapped key order makes the "
+                "write silently match no rows, so the paired update/delete diverges "
+                "(e.g. O_CARRIER_ID set but NEW_ORDER row still present). Use the key order "
+                "of the target statement."
+            ),
+        ))
+
+    for site in _new_sites(
+        table_column_prefix_mismatch_sql,
+        lambda v: (v["function"], v["line"], v["column"]),
+    ):
+        violations.append(VerificationViolation(
+            code="TABLE_COLUMN_PREFIX_MISMATCH",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} references column {site['column']} in a "
+                f"single-table statement whose other columns use the {site['expected_prefix']}_ "
+                f"prefix. {site['column']} looks like a truncated {site['expected_prefix']}_ "
+                "column and does not exist, so PostgreSQL raises UndefinedColumn for every "
+                "row. Use the table's full column name."
+            ),
+        ))
+
+    for site in _new_sites(
+        ambiguous_values_alias_sql,
+        lambda v: (v["function"], v["line"], tuple(v["columns"])),
+    ):
+        violations.append(VerificationViolation(
+            code="AMBIGUOUS_VALUES_ALIAS",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} references unqualified column(s) "
+                f"{', '.join(site['columns'])} while a VALUES alias declares the same "
+                "name(s). In PostgreSQL the unqualified reference matches both the target "
+                "table and the alias, so the statement raises 'column reference ... is "
+                "ambiguous' for every row. Qualify the target columns (e.g. ORDERS.O_ID) "
+                "or rename the VALUES alias columns."
+            ),
+        ))
+
+    for site in _new_sites(
+        empty_params_with_placeholders_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="EMPTY_PARAMS_WITH_PLACEHOLDERS",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} calls execute() with an empty parameter list "
+                "while the SQL still contains placeholders. psycopg2 indexes the parameter "
+                "sequence for each placeholder and raises 'IndexError: list index out of "
+                "range'. Pass a value for every placeholder, or remove the statement."
+            ),
+        ))
+
+    for site in _new_sites(
+        mogrify_with_params_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="MOGRIFY_WITH_PARAMS",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} builds SQL with cursor.mogrify() and also "
+                "passes the same values to execute() as parameters. mogrify() already "
+                "interpolates them, so psycopg2 raises 'not all arguments converted during "
+                "string formatting'. Either keep %s placeholders and pass the flattened "
+                "parameters, or mogrify and pass no parameters for that fragment."
+            ),
+        ))
+
+    for site in _new_sites(
+        statement_placeholder_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="STATEMENT_AS_PARAMETER",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} passes SQL text through a value placeholder "
+                f"({site['fragment']}). Placeholders are for values: the driver quotes the "
+                "statement as a string literal and PostgreSQL raises a syntax error at the "
+                "first keyword. Inline the statement into the SQL string, or execute it as a "
+                "separate statement."
+            ),
+        ))
+
+    original_agg = aggregate_queries_sql(original_source)
+    optimized_agg = aggregate_queries_sql(optimized_source)
+    for fn_name, opt_agg in optimized_agg.items():
+        if not _in_target_regions(fn_name):
+            continue
+        orig_agg = original_agg.get(fn_name)
+        if not orig_agg or not orig_agg.get("has_group_by"):
+            continue
+        if opt_agg.get("has_group_by") or opt_agg.get("has_reducer"):
+            continue
+        violations.append(VerificationViolation(
+            code="AGGREGATE_REDUCTION_DROPPED",
+            severity="ERROR",
+            message=(
+                f"Function {fn_name} replaced a GROUP BY query with a plain multi-row "
+                "fetch and no Python-side reduction. GROUP BY collapses many rows into "
+                "one per key (e.g. MIN(NO_O_ID) per district); picking one row per key in "
+                "Python without min()/max()/sorted() selects an arbitrary row, so the "
+                "txn delivers/deletes the wrong order and breaks contiguity (CC3). Keep "
+                "the GROUP BY in SQL, or reduce with min()/max() over the fetched rows."
+            ),
+            expected=orig_agg,
+            actual=opt_agg,
+        ))
+
+    orig_identity = orig_identity_sql(original_source)
+    for site in narrow_key_pick_sql(optimized_source):
+        if not _in_target_regions(site["function"]):
+            continue
+        tables = {_producer_table(sql) for sql in site["sqls"]}
+        tables.discard("")
+        if not tables:
+            continue
+        pinned = _pinned_names(_resolve_region_node(opt_ast_map, site["function"]))
+        for table in sorted(tables):
+            identity = orig_identity.get(table, set())
+            if not identity:
+                continue
+            covered = set(site["keycols"])
+            for param in pinned:
+                for col in identity:
+                    if _name_matches_column(param, col):
+                        covered.add(col)
+            dropped = sorted(identity - covered)
+            if dropped:
+                violations.append(VerificationViolation(
+                    code="NARROW_KEY_PICK",
+                    severity="ERROR",
+                    message=(
+                        f"Function {site['function']} picks one row per key into "
+                        f"'{site['variable']}' from unordered fetched rows, but the key "
+                        f"({', '.join(site['keycols']) or 'unknown'}) drops identity "
+                        f"column(s) {', '.join(dropped)} that the original uses to "
+                        f"address {table}. The surviving row per key is arbitrary, so a "
+                        "later DELETE/UPDATE delivers the wrong order and breaks "
+                        "contiguity (CC3). Keep the full row key, or pick with GROUP BY "
+                        "/ ORDER BY + first-row / min() / max()."
+                    ),
+                ))
+                break
+
+    original_writes = write_tables_sql(original_source)
+    optimized_writes = write_tables_sql(optimized_source)
+    for fn_name, opt_tables in optimized_writes.items():
+        if not _in_target_regions(fn_name):
+            continue
+        orig_tables = original_writes.get(fn_name, set())
+        if not orig_tables:
+            continue
+        for missing in sorted(orig_tables - opt_tables):
+            violations.append(VerificationViolation(
+                code="WRITE_SET_CHANGED",
+                severity="ERROR",
+                message=(
+                    f"Function {fn_name} wrote {missing[0]} {missing[1]} in the original "
+                    "but has no such write in the rewrite. A dropped per-table write "
+                    "silently diverges state (e.g. O_CARRIER_ID set but the NEW_ORDER row "
+                    "still present). Restore the missing write for every table the "
+                    "original wrote."
+                ),
+                expected=sorted(f"{verb} {table}" for verb, table in orig_tables),
+                actual=sorted(f"{verb} {table}" for verb, table in opt_tables),
+            ))
+        for extra in sorted(opt_tables - orig_tables):
+            violations.append(VerificationViolation(
+                code="WRITE_SET_CHANGED",
+                severity="ERROR",
+                message=(
+                    f"Function {fn_name} writes {extra[0]} {extra[1]} but the original "
+                    "never wrote that table. An extra write corrupts state the original "
+                    "left untouched. Remove it or write only the original tables."
+                ),
+                expected=sorted(f"{verb} {table}" for verb, table in orig_tables),
+                actual=sorted(f"{verb} {table}" for verb, table in opt_tables),
+            ))
+
+    for site in wrong_table_column_sql(original_source, optimized_source):
+        if not _in_target_regions(site["function"]):
+            continue
+        violations.append(VerificationViolation(
+            code="WRONG_TABLE_COLUMN",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} references column {site['column']} on table "
+                f"{site['table']}, but the original never uses that column for that table "
+                f"(it uses it for {', '.join(site['belongs_to'])}). The column does not "
+                "exist on the queried table, so the predicate matches nothing or raises "
+                "UndefinedColumn. Use the queried table's own key columns."
+            ),
+        ))
+
+    for site in _new_sites(
+        insert_column_values_arity_sql,
+        lambda v: (v["function"], v["line"]),
+    ):
+        violations.append(VerificationViolation(
+            code="INSERT_COLUMN_VALUES_MISMATCH",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} inserts into {site['table'] or 'the table'} "
+                f"with {site['columns']} column(s) but {site['values']} value(s) per row. "
+                "The column count and the VALUES width disagree, so the statement fails "
+                "for every row. Make the VALUES row match the column list."
+            ),
+        ))
+
+    for site in _new_sites(
+        unknown_values_column_sql,
+        lambda v: (v["function"], v["line"], v["alias"], v["column"]),
+    ):
+        violations.append(VerificationViolation(
+            code="UNKNOWN_VALUES_COLUMN",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} references {site['alias']}.{site['column']} "
+                f"but the VALUES alias {site['alias']} declares no such column. "
+                "PostgreSQL raises 'column does not exist' for every row. Add the "
+                "column to the alias list (and to every VALUES row), or reference a "
+                "declared alias column."
+            ),
+        ))
+
+    for site in _new_sites(
+        group_by_consistency_sql,
+        lambda v: (v["function"], v["line"], v["column"]),
+    ):
+        violations.append(VerificationViolation(
+            code="GROUP_BY_CONSISTENCY",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} selects bare column {site['column']} "
+                "while grouping by other columns. PostgreSQL raises 'column must "
+                "appear in the GROUP BY clause or be used in an aggregate function' "
+                "for every execution. Add the column to GROUP BY (or aggregate it)."
+            ),
+        ))
+
+    original_modifiers = returned_select_modifiers_sql(original_source)
+    optimized_modifiers = returned_select_modifiers_sql(optimized_source)
+    for fn_name, variables in optimized_modifiers.items():
+        if not _in_target_regions(fn_name):
+            continue
+        original_variables = original_modifiers.get(fn_name, {})
+        for variable, mods in variables.items():
+            original_mods = original_variables.get(variable)
+            if not original_mods:
+                continue
+            for key in ("order_by", "limit"):
+                if True in original_mods.get(key, []) and True not in mods.get(key, []):
+                    violations.append(VerificationViolation(
+                        code="RETURN_ORDER_CHANGED",
+                        severity="ERROR",
+                        message=(
+                            f"Function {fn_name} returns '{variable}' from a SELECT that "
+                            f"dropped {'ORDER BY' if key == 'order_by' else 'LIMIT'} present "
+                            "in the original. Without it the rewrite returns an arbitrary "
+                            "row (e.g. latest order per customer) instead of the "
+                            "deterministic one. Keep the ORDER BY / LIMIT clauses."
+                        ),
+                        expected=original_mods,
+                        actual=mods,
+                    ))
+            if (
+                True not in original_mods.get("join", [])
+                and True in mods.get("join", [])
+                and True in mods.get("limit", [])
+            ):
+                violations.append(VerificationViolation(
+                    code="RETURN_JOIN_LIMIT_COLLAPSE",
+                    severity="ERROR",
+                    message=(
+                        f"Function {fn_name} returns '{variable}' from a JOIN query with a "
+                        "top-level LIMIT, but the original queried a single table. LIMIT "
+                        "applies to joined rows, so a 1:N join collapses to one joined row "
+                        "(e.g. one order line instead of all lines of the latest order). "
+                        "Move the LIMIT into a subquery/LATERAL that selects the single "
+                        "parent row first, then join the children without a top-level LIMIT."
+                    ),
+                    expected=original_mods,
+                    actual=mods,
+                ))
+
+    original_row_widths = returned_row_widths_sql(original_source)
+    optimized_row_widths = returned_row_widths_sql(optimized_source)
+    for fn_name, variables in optimized_row_widths.items():
+        if not _in_target_regions(fn_name):
+            continue
+        original_variables = original_row_widths.get(fn_name, {})
+        for variable, widths in variables.items():
+            original_widths = original_variables.get(variable)
+            if not original_widths or set(original_widths) == set(widths):
+                continue
+            violations.append(VerificationViolation(
+                code="RETURNED_ROW_WIDTH_CHANGED",
+                severity="ERROR",
+                message=(
+                    f"Function {fn_name} returns '{variable}' fetched from a SELECT with "
+                    f"{widths} column(s), but the original returned {original_widths}. A "
+                    "fetched row that is part of the transaction output must keep its "
+                    "projection: extra/fewer columns change the returned row and the wire "
+                    "result even when the return statement is unchanged. Keep the SELECT "
+                    "list identical, or build a separate local row for internal use."
+                ),
+                expected=original_widths,
+                actual=widths,
+            ))
+
+    for site in _new_sites(
         percent_format_arity_violations,
         lambda v: (v["function"], v["template"], v["line"]),
     ):
@@ -572,8 +1213,11 @@ def verify_contract(original_source: str, optimized_source: str, contract: Rewri
             actual=site["actual"],
         ))
 
+    original_identifiers = _mentioned_names(original_source)
     for site in _new_sites(
-        undefined_name_violations,
+        functools.partial(
+            undefined_name_violations, allowed_extra=original_identifiers
+        ),
         lambda v: (v["function"], v["name"]),
     ):
         violations.append(VerificationViolation(
@@ -581,10 +1225,27 @@ def verify_contract(original_source: str, optimized_source: str, contract: Rewri
             severity="ERROR",
             message=(
                 f"Function {site['function']} references name '{site['name']}' which is never "
-                "bound in the function, an enclosing scope, the module, or builtins; this "
-                "raises `NameError` at runtime. Bind it — a comprehension must include its "
+                "bound in the function, an enclosing scope, the module, or builtins, and does "
+                "not appear anywhere in the original file; this raises `NameError` at runtime. "
+                "Bind it — a comprehension must include its "
                 f"`for {site['name']} in <iterable>` clause; otherwise add the missing "
                 "assignment or parameter."
+            ),
+        ))
+
+    for site in _new_sites(
+        possibly_unbound_violations,
+        lambda v: (v["function"], v["name"]),
+    ):
+        violations.append(VerificationViolation(
+            code="POSSIBLY_UNBOUND_LOCAL",
+            severity="ERROR",
+            message=(
+                f"Function {site['function']} reads local '{site['name']}' on a path where "
+                "it may not be assigned yet; Python raises UnboundLocalError "
+                f"(\"local variable '{site['name']}' referenced before assignment\"). "
+                "Assign it on every branch before the read, or move the read inside the "
+                "branch that binds it."
             ),
         ))
 
@@ -664,7 +1325,9 @@ def verify_contract(original_source: str, optimized_source: str, contract: Rewri
         expected_targets=coverage_result.expected_targets,
         transformed_targets=coverage_result.transformed_targets,
         missing_targets=coverage_result.missing_targets,
-        rewrite_coverage=coverage_result.rewrite_coverage
+        rewrite_coverage=coverage_result.rewrite_coverage,
+        gaps=[VerificationGap(**gap) for gap in collected_gaps],
+        verification_status="PARTIAL" if collected_gaps else "FULL",
     )
 
 def _get_all_functions(ast: FileAnalysis) -> List[FunctionAnalysis]:
@@ -764,6 +1427,18 @@ def check_rewrite_coverage(
 
         # Check if AST is unchanged
         if orig_node is not None and opt_node is not None and ast.dump(orig_node) == ast.dump(opt_node):
+            # Loop-free targets legitimately have nothing to batch: report NO_OP
+            # instead of a missing rewrite so they neither inflate nor deflate
+            # required-target coverage.
+            if not contract.rewrite_required and not is_single_query(contract):
+                target_coverage.append(TargetStatus(
+                    file=t.file,
+                    function=fn_key,
+                    status="NO_OP",
+                    details="No rewritable pattern (loop-free); original preserved by design.",
+                ))
+                continue
+
             unchanged = TargetStatus(
                 file=t.file,
                 function=fn_key,
@@ -866,14 +1541,21 @@ def check_rewrite_coverage(
             
     expected_targets = len(contract.targets)
     transformed_targets = sum(1 for tc in target_coverage if tc.status == "TRANSFORMED")
-    missing_targets = expected_targets - transformed_targets
-    rewrite_coverage = round(transformed_targets / expected_targets, 3) if expected_targets > 0 else 1.0
+    # Loop-free targets (rewrite_required=False) have nothing to rewrite, so they
+    # are neither required nor counted in the numerator — even if the optimizer
+    # rewrote them, coverage stays within [0.0, 1.0].
+    required_targets = expected_targets if contract.rewrite_required else 0
+    transformed_required = transformed_targets if contract.rewrite_required else 0
+    missing_targets = required_targets - transformed_required
+    rewrite_coverage = (
+        round(transformed_required / required_targets, 3) if required_targets > 0 else 1.0
+    )
     
     check_status = "PASS" if missing_targets == 0 else "FAIL"
     checks.append(VerificationCheck(
         name="check_rewrite_coverage",
         status=check_status,
-        details=f"{transformed_targets}/{expected_targets} targets transformed (coverage={rewrite_coverage})"
+        details=f"{transformed_required}/{required_targets} required targets transformed (coverage={rewrite_coverage})"
     ))
     
     overall_status = "PASS" if not violations else "FAIL"

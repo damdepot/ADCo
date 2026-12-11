@@ -68,6 +68,16 @@ def _issue_signature(verdict: Any) -> tuple:
     return tuple(sorted(issues, key=lambda item: tuple(str(part) for part in item)))
 
 
+def _verdict_noop(verdict: Any) -> bool:
+    """True when the verifier found nothing to rewrite (loop-free target)."""
+    if not isinstance(verdict, dict):
+        return False
+    coverage = verdict.get("target_coverage") or []
+    return bool(coverage) and all(
+        isinstance(tc, dict) and tc.get("status") == "NO_OP" for tc in coverage
+    )
+
+
 def _function_unchanged(
     target_dir: str, sandbox_dir: str, rel_file: str, function: str
 ) -> bool:
@@ -340,29 +350,29 @@ def make_orchestrate(
                         pass
 
             if passed:
-                status = "PASS"
+                status = "NO_OP" if _verdict_noop(verdict) else "PASS"
             else:
                 risk_rejected = qfn in (ctx.state.get("risk_rejections") or [])
                 unchanged = _target_unchanged(
                     ctx.state.get("target", ""), sandbox, rel_file, qfn, pattern
                 )
-                if unchanged:
-                    # The original function is preserved: either a HIGH-risk
-                    # rewrite was blocked, or the optimizer never produced a valid
-                    # rewrite. Both are acceptable (RESTRICTED) outcomes rather
-                    # than pipeline failures.
+                if risk_rejected and unchanged:
+                    # A HIGH-risk rewrite was blocked and the original function
+                    # survives intact: an acceptable RESTRICTED outcome.
                     status = "RESTRICTED"
                     verdict = {
                         "status": "RESTRICTED",
                         "summary": (
                             "HIGH-risk transformation blocked; original function preserved."
-                            if risk_rejected
-                            else "No valid rewrite produced; original function preserved."
                         ),
                         "violations": [],
                         "target_coverage": [],
                     }
+                elif _verdict_noop(verdict):
+                    # Loop-free target with nothing to batch: not a failure.
+                    status = "NO_OP"
                 else:
+                    # Keep the real verdict so finalize surfaces its violations.
                     status = "FAIL"
 
             results.append(
@@ -388,10 +398,13 @@ def finalize(ctx: Context, node_input: Any = None) -> Event:
     n_total = len(results)
     n_pass = sum(1 for r in results if r.get("status") == "PASS")
     n_restricted = sum(1 for r in results if r.get("status") == "RESTRICTED")
-    # Zero contracts is an accepted no-op: some datasets (e.g. the stats
-    # query-layer app) have no rewritable per-function pattern, so the
-    # rewriter must pass through unchanged rather than fail the pipeline.
-    all_ok = all(r.get("status") in ("PASS", "RESTRICTED") for r in results)
+    n_noop = sum(1 for r in results if r.get("status") == "NO_OP")
+    # Zero contracts (or only loop-free targets) is an accepted no-op: some
+    # datasets (e.g. the stats query-layer app) have no rewritable per-function
+    # pattern, so the rewriter must pass through unchanged rather than fail the
+    # pipeline. Coverage is measured against required targets only.
+    required = n_total - n_noop - n_restricted
+    all_ok = all(r.get("status") in ("PASS", "NO_OP", "RESTRICTED") for r in results)
 
     errors = [
         v
@@ -406,7 +419,33 @@ def finalize(ctx: Context, node_input: Any = None) -> Event:
         if v.get("severity") == "WARNING"
     ]
 
-    summary = f"{n_pass}/{n_total} target functions transformed."
+    seen_gaps: set[tuple] = set()
+    gaps: list[dict[str, Any]] = []
+    for r in results:
+        for gap in ((r.get("verification") or {}).get("gaps") or []):
+            if not isinstance(gap, dict):
+                continue
+            key = (
+                gap.get("check"),
+                gap.get("function", ""),
+                gap.get("line"),
+                gap.get("reason", ""),
+            )
+            if key in seen_gaps:
+                continue
+            seen_gaps.add(key)
+            gaps.append(gap)
+    verification_status = "PARTIAL" if gaps else "FULL"
+    gap_policy = ctx.state.get("gap_policy") or "warn"
+    gap_lines = [
+        f"[GAP] {gap.get('check')}: {gap.get('reason')}"
+        for gap in gaps
+        if gap.get("check")
+    ]
+
+    summary = f"{n_pass}/{required} required target functions transformed."
+    if n_noop:
+        summary += f" {n_noop} no-op (no rewritable pattern)."
     if n_restricted:
         summary += (
             f" {n_restricted} restricted (HIGH-risk transformation blocked; "
@@ -416,11 +455,14 @@ def finalize(ctx: Context, node_input: Any = None) -> Event:
     det = {
         "status": "PASS" if all_ok else "FAIL",
         "summary": summary,
-        "expected_targets": n_total,
+        "expected_targets": required,
         "transformed_targets": n_pass,
         "restricted_targets": n_restricted,
-        "missing_targets": n_total - n_pass - n_restricted,
-        "rewrite_coverage": (n_pass / n_total) if n_total else 1.0,
+        "noop_targets": n_noop,
+        "missing_targets": required - n_pass,
+        "rewrite_coverage": (n_pass / required) if required else 1.0,
+        "gaps": gaps,
+        "verification_status": verification_status,
         "target_coverage": [
             {
                 "file": r.get("file", ""),
@@ -428,6 +470,8 @@ def finalize(ctx: Context, node_input: Any = None) -> Event:
                 "status": (
                     "TRANSFORMED"
                     if r.get("status") == "PASS"
+                    else "NO_OP"
+                    if r.get("status") == "NO_OP"
                     else "RESTRICTED"
                     if r.get("status") == "RESTRICTED"
                     else "MISSING_REWRITE"
@@ -435,6 +479,8 @@ def finalize(ctx: Context, node_input: Any = None) -> Event:
                 "details": (
                     "HIGH-risk transformation blocked; original function preserved."
                     if r.get("status") == "RESTRICTED"
+                    else "No rewritable pattern (loop-free); original preserved by design."
+                    if r.get("status") == "NO_OP"
                     else (r.get("verification") or {}).get("summary", "")
                     if r.get("status") != "PASS"
                     else "Target function transformed."
@@ -468,26 +514,56 @@ def finalize(ctx: Context, node_input: Any = None) -> Event:
         if r.get("status") == "RESTRICTED"
     ]
 
-    if not all_ok:
-        vo = {
-            "status": "FAIL",
-            "category": (
-                llm.get("category")
-                if llm.get("category") not in (None, "", "NONE")
-                else "strategy_not_applied"
-            ),
-            "reason": det["summary"],
-            "detail": "; ".join(
-                f"{r.get('file')}::{r.get('function')}"
-                for r in results
-                if r.get("status") not in ("PASS", "RESTRICTED")
-            ),
-            "suggestion": llm.get("suggestion", "")
-            or (
-                "Apply the Acceptance Checklist: remove every DB call from loops "
-                "and hoist batch reads/writes."
-            ),
-        }
+    # A "fail" gap policy escalates a PARTIAL (deterministic PASS with skipped
+    # checks) into a deterministic FAIL. A real deterministic FAIL already
+    # wins, so it keeps its own verdict/category regardless of policy.
+    gap_escalates = gap_policy == "fail" and bool(gaps) and all_ok
+    if gap_escalates:
+        det["status"] = "FAIL"
+
+    if not all_ok or gap_escalates:
+        if gap_escalates:
+            affected_checks = sorted(
+                {str(gap.get("check")) for gap in gaps if gap.get("check")}
+            )
+            vo = {
+                "status": "FAIL",
+                "category": "unverified",
+                "reason": (
+                    f"{len(gaps)} verification gap(s) across "
+                    f"{len(affected_checks)} check(s) could not evaluate their "
+                    f"input: {', '.join(affected_checks)}."
+                ),
+                "detail": "; ".join(gap_lines),
+                "suggestion": llm.get("suggestion", "")
+                or (
+                    "Make the target's SQL and parameters statically resolvable, "
+                    "or provide the missing source, so every deterministic check runs."
+                ),
+            }
+        else:
+            vo = {
+                "status": "FAIL",
+                "category": (
+                    llm.get("category")
+                    if llm.get("category") not in (None, "", "NONE")
+                    else "strategy_not_applied"
+                ),
+                "reason": det["summary"],
+                "detail": "; ".join(
+                    [
+                        f"{r.get('file')}::{r.get('function')}"
+                        for r in results
+                        if r.get("status") not in ("PASS", "NO_OP", "RESTRICTED")
+                    ]
+                    + gap_lines
+                ),
+                "suggestion": llm.get("suggestion", "")
+                or (
+                    "Apply the Acceptance Checklist: remove every DB call from loops "
+                    "and hoist batch reads/writes."
+                ),
+            }
     else:
         # Deterministic verification is authoritative: every target transformed
         # (or safely restricted to its original) means PASS. The advisory LLM
@@ -499,6 +575,7 @@ def finalize(ctx: Context, node_input: Any = None) -> Event:
             f"[{w.get('code')}] {w.get('message')}" for w in warnings
         ]
         detail_parts.extend(restricted_lines)
+        detail_parts.extend(gap_lines)
         vo = {
             "status": "PASS",
             "category": "NONE",
